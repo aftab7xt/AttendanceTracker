@@ -115,7 +115,7 @@ fun HeaderBar(
 ) {
     Layout(
         contents = listOf(
-            { navigation?.invoke() },
+            { if (navigation != null) navigation() },
             title,
             {
                 if (actions != null) {
