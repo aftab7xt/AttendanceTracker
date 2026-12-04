@@ -1,0 +1,128 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Grant Gradle wrapper permission
+        run: chmod +x ./gradlew
+
+      - name: Write local.properties
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          echo "SUPABASE_URL=${{ secrets.SUPABASE_URL }}" >> local.properties
+          echo "SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }}" >> local.properties
+
+      - name: Decode keystore
+        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > keystore.jks
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease
+
+      - name: Sign APK
+        env:
+          STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          BUILD_TOOLS_VERSION=$(ls $ANDROID_HOME/build-tools | sort -V | tail -n 1)
+          APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+          $APKSIGNER sign \
+            --ks keystore.jks \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass pass:"$STORE_PASS" \
+            --key-pass pass:"$KEY_PASS" \
+            --out "AttendanceTracker-${{ github.ref_name }}.apk" \
+            app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - name: Verify signed APK
+        run: |
+          BUILD_TOOLS_VERSION=$(ls $ANDROID_HOME/build-tools | sort -V | tail -n 1)
+          APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+          $APKSIGNER verify "AttendanceTracker-${{ github.ref_name }}.apk"
+          echo "APK verification passed"
+
+      - name: Cleanup secrets from runner
+        if: always()
+        run: |
+          rm -f keystore.jks
+          rm -f local.properties
+
+      - name: Generate AI Changelog via Groq
+        id: changelog
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+
+          if [ -z "$PREVIOUS_TAG" ]; then
+            RANGE="HEAD"
+          else
+            RANGE="$PREVIOUS_TAG..HEAD"
+          fi
+
+          RAW_LOGS=$(git log $RANGE --pretty=format:"- %s%n%b")
+
+          if [ -z "$RAW_LOGS" ]; then
+            echo "CHANGELOG=No notable changes in this release." >> $GITHUB_ENV
+            exit 0
+          fi
+
+          SYSTEM_PROMPT="You are a release notes writer for an Android app called Attendance Tracker, a college student attendance tracking app. Given raw git commit messages, write a concise user-facing changelog. Rules: 1) Only include changes that a user would actually notice - new features, visible UI changes, fixed crashes or bugs, performance improvements. 2) Skip and completely ignore: internal refactors, code modularization, code cleanup, CI/workflow changes, dependency bumps, version bumps, and any commit prefixed with refactor/chore/style/ci/build - unless it has a clear visible effect on the user. 3) Use three sections: ### ✨ New Features, ### ⚡ Improvements, ### 🐛 Bug Fixes - but OMIT any section entirely if it has no entries. 4) Remove commit type prefixes like feat(scope): or fix(scope):, clean up wording, capitalize each bullet point. 5) Output ONLY raw Markdown. No code fences. No preamble."
+
+          JSON_PAYLOAD=$(jq -n \
+            --arg model "llama-3.3-70b-versatile" \
+            --arg system "$SYSTEM_PROMPT" \
+            --arg user "$RAW_LOGS" \
+            '{
+              model: $model,
+              messages: [
+                {role: "system", content: $system},
+                {role: "user", content: $user}
+              ],
+              temperature: 0.2
+            }')
+
+          RESPONSE=$(curl -s -X POST "https://api.groq.com/openai/v1/chat/completions" \
+            -H "Authorization: Bearer $GROQ_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "$JSON_PAYLOAD")
+
+          CHANGELOG=$(echo "$RESPONSE" | jq -r '.choices[0].message.content')
+
+          if [ "$CHANGELOG" == "null" ] || [ -z "$CHANGELOG" ]; then
+            CHANGELOG=$(printf "### Raw Commits\n\n%s" "$RAW_LOGS")
+          fi
+
+          echo "CHANGELOG<<EOF" >> $GITHUB_ENV
+          echo "$CHANGELOG" >> $GITHUB_ENV
+          echo "EOF" >> $GITHUB_ENV
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body: ${{ env.CHANGELOG }}
+          files: AttendanceTracker-${{ github.ref_name }}.apk
+          fail_on_unmatched_files: true
